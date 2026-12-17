@@ -15,10 +15,9 @@
 package cmd
 
 import (
-	"context"
-	"encoding/json"
+	"errors"
 	"fmt"
-	"os"
+	"io"
 	"strings"
 
 	apikeys "cloud.google.com/go/apikeys/apiv2"
@@ -29,29 +28,31 @@ import (
 
 var showFullKey bool
 
+// APIKeyDetail represents the full configuration and restrictions of a single API key.
 type APIKeyDetail struct {
 	Name             string   `json:"name"`
 	DisplayName      string   `json:"displayName"`
-	Uid              string   `json:"uid"`
+	UID              string   `json:"uid"`
 	KeyString        string   `json:"keyString"`
 	CreateTime       string   `json:"createTime"`
 	UpdateTime       string   `json:"updateTime,omitempty"`
 	IsUnrestricted   bool     `json:"isUnrestricted"`
 	APITargets       []string `json:"apiTargets,omitempty"`
 	BrowserReferrers []string `json:"browserReferrers,omitempty"`
-	ServerIps        []string `json:"serverIps,omitempty"`
+	ServerIPs        []string `json:"serverIps,omitempty"`
 	AndroidApps      []string `json:"androidApps,omitempty"`
-	IosBundles       []string `json:"iosBundles,omitempty"`
+	IOSBundles       []string `json:"iosBundles,omitempty"`
 }
 
 var detailsCmd = &cobra.Command{
-	Use:   "details [KEY_ID_OR_NAME]",
-	Short: "Get details for a specific API key",
+	Use:     "details [KEY_ID_OR_NAME]",
+	GroupID: auditGroupID,
+	Short:   "Get details for a specific API key",
 	Long: `Provides a deep-dive view into a specific API key's configuration.
-It displays all assigned application restrictions (IPs, HTTP Referrers, iOS/Android apps) 
+It displays all assigned application restrictions (IPs, HTTP Referrers, iOS/Android apps)
 as well as explicit API targets.
 
-By default, the API key string itself is truncated to prevent accidental exposure 
+By default, the API key string itself is truncated to prevent accidental exposure
 (e.g., in screenshots or CI/CD logs). Use the --full flag to display the entire key.
 
 If the key is unrestricted, it will prominently warn the user.`,
@@ -65,31 +66,33 @@ If the key is unrestricted, it will prominently warn the user.`,
   apikeyscan details my-api-key --json`,
 	Args: cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
-		projectID, err := getProjectID()
+		ctx := cmd.Context()
+		projectID, err := resolveProjectID(ctx)
 		if err != nil {
 			return err
 		}
 
-		ctx := context.Background()
 		client, err := apikeys.NewClient(ctx)
 		if err != nil {
-			return fmt.Errorf("failed to create apikeys client: %v", err)
+			return fmt.Errorf("creating apikeys client: %w", err)
 		}
-		defer client.Close()
+		defer func() {
+			if closeErr := client.Close(); closeErr != nil && !jsonOutput {
+				_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "warning: closing apikeys client: %v\n", closeErr)
+			}
+		}()
 
 		keyArg := args[0]
-		var targetKey *apikeyspb.Key
 
-		// 1. Try fetching it directly
+		// 1. Try fetching directly by full resource name or key ID.
 		nameToFetch := keyArg
 		if !strings.HasPrefix(nameToFetch, "projects/") {
 			nameToFetch = fmt.Sprintf("projects/%s/locations/global/keys/%s", projectID, nameToFetch)
 		}
 
-		req := &apikeyspb.GetKeyRequest{Name: nameToFetch}
-		targetKey, err = client.GetKey(ctx, req)
+		targetKey, err := client.GetKey(ctx, &apikeyspb.GetKeyRequest{Name: nameToFetch})
 
-		// 2. Search by Display Name or UID if not found
+		// 2. Fallback to searching by Display Name or UID.
 		if err != nil {
 			parent := fmt.Sprintf("projects/%s/locations/global", projectID)
 			it := client.ListKeys(ctx, &apikeyspb.ListKeysRequest{Parent: parent})
@@ -97,7 +100,7 @@ If the key is unrestricted, it will prominently warn the user.`,
 
 			for {
 				k, errList := it.Next()
-				if errList == iterator.Done {
+				if errors.Is(errList, iterator.Done) {
 					break
 				}
 				if errList != nil {
@@ -112,131 +115,146 @@ If the key is unrestricted, it will prominently warn the user.`,
 			}
 
 			if !found {
-				return fmt.Errorf("could not find an API key matching ID, UID, or Display Name '%s'", keyArg)
+				return fmt.Errorf("could not find an API key matching ID, UID, or Display Name %q", keyArg)
 			}
 		}
 
-		// 3. Fetch the string value
-		keyStringReq := &apikeyspb.GetKeyStringRequest{Name: targetKey.Name}
+		// 3. Fetch the key string value.
 		finalKeyString := "ERROR (could not fetch)"
-		resp, err := client.GetKeyString(ctx, keyStringReq)
+		resp, err := client.GetKeyString(ctx, &apikeyspb.GetKeyStringRequest{Name: targetKey.Name})
 		if err == nil {
-			rawKey := resp.KeyString
-			// Truncate the key unless the --full flag is explicitly passed
-			if !showFullKey && len(rawKey) > 12 {
-				finalKeyString = rawKey[:6] + "..." + rawKey[len(rawKey)-5:]
-			} else {
-				finalKeyString = rawKey
+			finalKeyString = resp.KeyString
+			if !showFullKey {
+				finalKeyString = truncateKey(resp.KeyString)
 			}
 		}
 
-		// 4. Build Detail Struct
-		detail := APIKeyDetail{
-			Name:           targetKey.Name,
-			DisplayName:    targetKey.DisplayName,
-			Uid:            targetKey.Uid,
-			KeyString:      finalKeyString,
-			CreateTime:     targetKey.CreateTime.AsTime().String(),
-			IsUnrestricted: targetKey.Restrictions == nil || len(targetKey.Restrictions.ApiTargets) == 0,
-		}
-		if targetKey.UpdateTime != nil {
-			detail.UpdateTime = targetKey.UpdateTime.AsTime().String()
-		}
-
-		if targetKey.Restrictions != nil {
-			for _, t := range targetKey.Restrictions.ApiTargets {
-				detail.APITargets = append(detail.APITargets, t.Service)
-			}
-			if browser := targetKey.Restrictions.GetBrowserKeyRestrictions(); browser != nil {
-				detail.BrowserReferrers = browser.AllowedReferrers
-			} else if server := targetKey.Restrictions.GetServerKeyRestrictions(); server != nil {
-				detail.ServerIps = server.AllowedIps
-			} else if android := targetKey.Restrictions.GetAndroidKeyRestrictions(); android != nil {
-				for _, app := range android.AllowedApplications {
-					detail.AndroidApps = append(detail.AndroidApps, fmt.Sprintf("%s (%s)", app.PackageName, app.Sha1Fingerprint))
-				}
-			} else if ios := targetKey.Restrictions.GetIosKeyRestrictions(); ios != nil {
-				detail.IosBundles = ios.AllowedBundleIds
-			}
-		}
+		// 4. Build detail struct.
+		detail := buildAPIKeyDetail(targetKey, finalKeyString)
 
 		if jsonOutput {
-			encoder := json.NewEncoder(os.Stdout)
-			encoder.SetIndent("", "  ")
-			if err := encoder.Encode(detail); err != nil {
-				return fmt.Errorf("failed to encode json: %v", err)
-			}
-			return nil
+			return writeJSON(cmd.OutOrStdout(), detail)
 		}
 
-		// 5. Standard CLI Output
-		fmt.Println(StyleAccent.Render("=== API Key Details ==="))
-		fmt.Printf("Name:         %s\n", StyleMuted.Render(detail.Name))
-		fmt.Printf("Display Name: %s\n", detail.DisplayName)
-		fmt.Printf("UID:          %s\n", StyleID.Render(detail.Uid))
-		fmt.Printf("Key String:   %s\n", StyleMuted.Render(detail.KeyString))
-		fmt.Printf("Created:      %s\n", StyleMuted.Render(detail.CreateTime))
-		if detail.UpdateTime != "" {
-			fmt.Printf("Updated:      %s\n", StyleMuted.Render(detail.UpdateTime))
-		}
-
-		fmt.Println(StyleAccent.Render("\n--- Restrictions ---"))
-
-		if targetKey.Restrictions == nil {
-			fmt.Println(StyleFail.Render("Status: FULLY UNRESTRICTED (Dangerous!)"))
-			fmt.Println(StyleMuted.Render("- This key can call any API enabled in the project."))
-			fmt.Println(StyleMuted.Render("- This key can be used from any IP address or application."))
-		} else {
-			// Print API restrictions
-			if len(detail.APITargets) == 0 {
-				fmt.Println("API Restrictions:", StyleWarn.Render("Unrestricted (Can call ANY enabled API)"))
-			} else {
-				fmt.Printf("API Restrictions: Restricted to %d API(s):\n", len(detail.APITargets))
-				for _, target := range targetKey.Restrictions.ApiTargets {
-					fmt.Printf("  - %s\n", StyleCommand.Render(target.Service))
-					if len(target.Methods) > 0 {
-						fmt.Printf("    Methods: %s\n", StyleMuted.Render(strings.Join(target.Methods, ", ")))
-					}
-				}
-			}
-
-			// Print Application restrictions
-			fmt.Print("App Restrictions: ")
-
-			if len(detail.BrowserReferrers) > 0 {
-				fmt.Println("Browser (HTTP Referrers)")
-				for _, r := range detail.BrowserReferrers {
-					fmt.Printf("  - %s\n", StyleMuted.Render(r))
-				}
-			} else if len(detail.ServerIps) > 0 {
-				fmt.Println("Server (IP Addresses)")
-				for _, ip := range detail.ServerIps {
-					fmt.Printf("  - %s\n", StyleMuted.Render(ip))
-				}
-			} else if len(detail.AndroidApps) > 0 {
-				fmt.Println("Android Apps")
-				for _, app := range detail.AndroidApps {
-					fmt.Printf("  - %s\n", StyleMuted.Render(app))
-				}
-			} else if len(detail.IosBundles) > 0 {
-				fmt.Println("iOS Apps")
-				for _, bundle := range detail.IosBundles {
-					fmt.Printf("  - %s\n", StyleMuted.Render(bundle))
-				}
-			} else {
-				fmt.Println(StyleMuted.Render("None (Can be used from anywhere)"))
-			}
-		}
-
-		if detail.IsUnrestricted {
-			fmt.Println(StyleFail.Render("\nThis API key is unrestricted. To prevent unauthorized use and quota theft, restrict your key to limit how it can be used."))
-		}
-
-		return nil
+		// 5. Render standard CLI output.
+		return printKeyDetails(cmd.OutOrStdout(), targetKey, detail)
 	},
 }
 
 func init() {
 	detailsCmd.Flags().BoolVar(&showFullKey, "full", false, "Show the full API key string instead of truncating it")
 	rootCmd.AddCommand(detailsCmd)
+}
+
+func buildAPIKeyDetail(targetKey *apikeyspb.Key, keyString string) APIKeyDetail {
+	detail := APIKeyDetail{
+		Name:           targetKey.Name,
+		DisplayName:    targetKey.DisplayName,
+		UID:            targetKey.Uid,
+		KeyString:      keyString,
+		CreateTime:     targetKey.CreateTime.AsTime().String(),
+		IsUnrestricted: isUnrestrictedAPI(targetKey),
+	}
+	if targetKey.UpdateTime != nil {
+		detail.UpdateTime = targetKey.UpdateTime.AsTime().String()
+	}
+
+	if targetKey.Restrictions == nil {
+		return detail
+	}
+
+	for _, t := range targetKey.Restrictions.ApiTargets {
+		detail.APITargets = append(detail.APITargets, t.Service)
+	}
+
+	switch {
+	case targetKey.Restrictions.GetBrowserKeyRestrictions() != nil:
+		detail.BrowserReferrers = targetKey.Restrictions.GetBrowserKeyRestrictions().AllowedReferrers
+	case targetKey.Restrictions.GetServerKeyRestrictions() != nil:
+		detail.ServerIPs = targetKey.Restrictions.GetServerKeyRestrictions().AllowedIps
+	case targetKey.Restrictions.GetAndroidKeyRestrictions() != nil:
+		for _, app := range targetKey.Restrictions.GetAndroidKeyRestrictions().AllowedApplications {
+			detail.AndroidApps = append(detail.AndroidApps, fmt.Sprintf("%s (%s)", app.PackageName, app.Sha1Fingerprint))
+		}
+	case targetKey.Restrictions.GetIosKeyRestrictions() != nil:
+		detail.IOSBundles = targetKey.Restrictions.GetIosKeyRestrictions().AllowedBundleIds
+	}
+
+	return detail
+}
+
+func printKeyDetails(w io.Writer, targetKey *apikeyspb.Key, detail APIKeyDetail) error {
+	ew := &errWriter{w: w}
+	ew.println(StyleAccent.Render("=== API Key Details ==="))
+	ew.printf("Name:         %s\n", StyleMuted.Render(detail.Name))
+	ew.printf("Display Name: %s\n", detail.DisplayName)
+	ew.printf("UID:          %s\n", StyleID.Render(detail.UID))
+	ew.printf("Key String:   %s\n", StyleMuted.Render(detail.KeyString))
+	ew.printf("Created:      %s\n", StyleMuted.Render(detail.CreateTime))
+	if detail.UpdateTime != "" {
+		ew.printf("Updated:      %s\n", StyleMuted.Render(detail.UpdateTime))
+	}
+
+	printRestrictions(ew, targetKey, detail)
+
+	if detail.IsUnrestricted {
+		ew.println(StyleFail.Render("\nThis API key is unrestricted. To prevent unauthorized use and quota theft, restrict your key to limit how it can be used."))
+	}
+	return ew.err
+}
+
+func printRestrictions(ew *errWriter, targetKey *apikeyspb.Key, detail APIKeyDetail) {
+	ew.println(StyleAccent.Render("\n--- Restrictions ---"))
+	if targetKey.Restrictions == nil {
+		ew.println(StyleFail.Render("Status: FULLY UNRESTRICTED (Dangerous!)"))
+		ew.println(StyleMuted.Render("- This key can call any API enabled in the project."))
+		ew.println(StyleMuted.Render("- This key can be used from any IP address or application."))
+		return
+	}
+
+	printAPIRestrictions(ew, targetKey.Restrictions.ApiTargets)
+	printAppRestrictions(ew, detail)
+}
+
+func printAPIRestrictions(ew *errWriter, targets []*apikeyspb.ApiTarget) {
+	if len(targets) == 0 {
+		ew.println("API Restrictions:", StyleWarn.Render("Unrestricted (Can call ANY enabled API)"))
+		return
+	}
+
+	ew.printf("API Restrictions: Restricted to %d API(s):\n", len(targets))
+	for _, target := range targets {
+		ew.printf("  - %s\n", StyleCommand.Render(target.Service))
+		if len(target.Methods) > 0 {
+			ew.printf("    Methods: %s\n", StyleMuted.Render(strings.Join(target.Methods, ", ")))
+		}
+	}
+}
+
+func printAppRestrictions(ew *errWriter, detail APIKeyDetail) {
+	ew.print("App Restrictions: ")
+	switch {
+	case len(detail.BrowserReferrers) > 0:
+		ew.println("Browser (HTTP Referrers)")
+		for _, r := range detail.BrowserReferrers {
+			ew.printf("  - %s\n", StyleMuted.Render(r))
+		}
+	case len(detail.ServerIPs) > 0:
+		ew.println("Server (IP Addresses)")
+		for _, ip := range detail.ServerIPs {
+			ew.printf("  - %s\n", StyleMuted.Render(ip))
+		}
+	case len(detail.AndroidApps) > 0:
+		ew.println("Android Apps")
+		for _, app := range detail.AndroidApps {
+			ew.printf("  - %s\n", StyleMuted.Render(app))
+		}
+	case len(detail.IOSBundles) > 0:
+		ew.println("iOS Apps")
+		for _, bundle := range detail.IOSBundles {
+			ew.printf("  - %s\n", StyleMuted.Render(bundle))
+		}
+	default:
+		ew.println(StyleMuted.Render("None (Can be used from anywhere)"))
+	}
 }

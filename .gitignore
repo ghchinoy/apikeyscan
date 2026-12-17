@@ -1,1 +1,17 @@
-apikeyscan
+# Compiled binary (root-anchored so skills/apikeyscan/ is not ignored)
+/apikeyscan
+dist/
+
+# Test & coverage artifacts
+coverage.out
+*.test
+
+# Local environment & OS metadata
+.env
+.env.local
+.DS_Store
+
+# Local agent / issue tracker state
+.serena/
+.beads/
+.dolt/

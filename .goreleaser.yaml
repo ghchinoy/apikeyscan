@@ -6,6 +6,7 @@ version: 2
 before:
   hooks:
     - go mod tidy
+
 builds:
   - id: "apikeyscan"
     main: .
@@ -21,8 +22,9 @@ builds:
       - arm64
 
 archives:
-  - format: tar.gz
-    # this name template makes the OS and Arch match what the install.sh expects
+  - formats:
+      - tar.gz
+    # This name template matches what scripts/install.sh expects.
     name_template: >-
       {{ .ProjectName }}_
       {{- title .Os }}_
@@ -31,7 +33,11 @@ archives:
       {{- else }}{{ .Arch }}{{ end }}
     format_overrides:
       - goos: windows
-        format: zip
+        formats:
+          - zip
+
+checksum:
+  name_template: "checksums.txt"
 
 changelog:
   sort: asc

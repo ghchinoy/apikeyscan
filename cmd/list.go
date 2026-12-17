@@ -16,10 +16,9 @@ package cmd
 
 import (
 	"context"
-	"encoding/json"
+	"errors"
 	"fmt"
-	"log"
-	"os"
+	"io"
 	"sort"
 	"strings"
 	"time"
@@ -30,10 +29,11 @@ import (
 	"google.golang.org/api/iterator"
 )
 
+// APIKeySummary represents a single API key entry returned by the list command.
 type APIKeySummary struct {
 	Name             string `json:"name"`
 	DisplayName      string `json:"displayName"`
-	Uid              string `json:"uid"`
+	UID              string `json:"uid"`
 	CreateTime       string `json:"createTime"`
 	RestrictionsText string `json:"restrictions"`
 	IsUnrestricted   bool   `json:"isUnrestricted"`
@@ -41,8 +41,9 @@ type APIKeySummary struct {
 }
 
 var listCmd = &cobra.Command{
-	Use:   "list",
-	Short: "List all API keys in the project",
+	Use:     "list",
+	GroupID: auditGroupID,
+	Short:   "List all API keys in the project",
 	Long: `Scans your Google Cloud project for all API keys and lists them in a tabular format.
 It highlights unrestricted keys so you can easily identify security risks.
 In JSON mode, it provides a deterministic output suitable for parsing by automated agents or jq.`,
@@ -55,17 +56,21 @@ In JSON mode, it provides a deterministic output suitable for parsing by automat
   # Output as JSON for agent/script parsing
   apikeyscan list --json`,
 	RunE: func(cmd *cobra.Command, args []string) error {
-		projectID, err := getProjectID()
+		ctx := cmd.Context()
+		projectID, err := resolveProjectID(ctx)
 		if err != nil {
 			return err
 		}
 
-		ctx := context.Background()
 		client, err := apikeys.NewClient(ctx)
 		if err != nil {
-			return fmt.Errorf("failed to create apikeys client: %v", err)
+			return fmt.Errorf("creating apikeys client: %w", err)
 		}
-		defer client.Close()
+		defer func() {
+			if closeErr := client.Close(); closeErr != nil && !jsonOutput {
+				_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "warning: closing apikeys client: %v\n", closeErr)
+			}
+		}()
 
 		parent := fmt.Sprintf("projects/%s/locations/global", projectID)
 		req := &apikeyspb.ListKeysRequest{Parent: parent}
@@ -74,7 +79,7 @@ In JSON mode, it provides a deterministic output suitable for parsing by automat
 		it := client.ListKeys(ctx, req)
 		for {
 			key, err := it.Next()
-			if err == iterator.Done {
+			if errors.Is(err, iterator.Done) {
 				break
 			}
 			if err != nil {
@@ -83,34 +88,11 @@ In JSON mode, it provides a deterministic output suitable for parsing by automat
 			keys = append(keys, key)
 		}
 
-		// Sort keys: Unrestricted first, then by creation date
-		sort.Slice(keys, func(i, j int) bool {
-			iUnrestricted := isUnrestrictedAPI(keys[i])
-			jUnrestricted := isUnrestrictedAPI(keys[j])
-			if iUnrestricted != jUnrestricted {
-				return iUnrestricted // Unrestricted (true) comes before Restricted (false)
-			}
-			return keys[i].CreateTime.AsTime().Before(keys[j].CreateTime.AsTime())
-		})
+		sortKeys(keys)
 
-		var summaries []APIKeySummary
-
+		summaries := make([]APIKeySummary, 0, len(keys))
 		for _, key := range keys {
-			keyStringReq := &apikeyspb.GetKeyStringRequest{Name: key.Name}
-			truncatedKey := "ERROR"
-			resp, err := client.GetKeyString(ctx, keyStringReq)
-			if err != nil {
-				if !jsonOutput {
-					log.Printf("Failed to get string for key %s: %v", key.Name, err)
-				}
-			} else {
-				fullKey := resp.KeyString
-				if len(fullKey) > 12 {
-					truncatedKey = fullKey[:6] + "..." + fullKey[len(fullKey)-5:]
-				} else {
-					truncatedKey = fullKey
-				}
-			}
+			truncatedKey := fetchTruncatedKey(ctx, cmd.ErrOrStderr(), client, key.Name)
 
 			displayName := key.DisplayName
 			if displayName == "" {
@@ -118,80 +100,22 @@ In JSON mode, it provides a deterministic output suitable for parsing by automat
 				displayName = parts[len(parts)-1]
 			}
 
-			summary := APIKeySummary{
+			summaries = append(summaries, APIKeySummary{
 				Name:             key.Name,
 				DisplayName:      displayName,
-				Uid:              key.Uid,
+				UID:              key.Uid,
 				CreateTime:       key.CreateTime.AsTime().Format(time.RFC3339),
-				RestrictionsText: getRestrictionsText(key),
+				RestrictionsText: restrictionsText(key),
 				IsUnrestricted:   isUnrestrictedAPI(key),
 				KeyTruncated:     truncatedKey,
-			}
-			summaries = append(summaries, summary)
+			})
 		}
 
 		if jsonOutput {
-			// Deterministic JSON output for Agents
-			encoder := json.NewEncoder(os.Stdout)
-			encoder.SetIndent("", "  ")
-			if err := encoder.Encode(summaries); err != nil {
-				return fmt.Errorf("failed to encode json: %v", err)
-			}
-			return nil
+			return writeJSON(cmd.OutOrStdout(), summaries)
 		}
 
-		// Standard CLI Output
-		if len(keys) == 0 {
-			fmt.Println("No API keys found in this project.")
-			return nil
-		}
-
-		fmt.Println(StyleAccent.Render(fmt.Sprintf("Fetching API Keys for project: %s\n", projectID)))
-
-		// Format headers by padding the raw strings FIRST, then coloring the padded strings
-		h1 := StyleAccent.Render(fmt.Sprintf("%-35s", "Display Name"))
-		h2 := StyleAccent.Render(fmt.Sprintf("%-12s", "Created"))
-		h3 := StyleAccent.Render(fmt.Sprintf("%-30s", "API Restrictions"))
-		h4 := StyleAccent.Render("API Key")
-
-		fmt.Printf("%s | %s | %s | %s\n", h1, h2, h3, h4)
-		fmt.Println(StyleCommand.Render(strings.Repeat("-", 105)))
-
-		for _, s := range summaries {
-			dispName := s.DisplayName
-			if len(dispName) > 33 {
-				dispName = dispName[:30] + "..."
-			}
-			createdFormatted := s.CreateTime[:10] // Just the date part
-
-			// 1. Pad the raw strings to fixed widths
-			paddedName := fmt.Sprintf("%-35s", dispName)
-			paddedDate := fmt.Sprintf("%-12s", createdFormatted)
-			paddedRest := fmt.Sprintf("%-30s", s.RestrictionsText)
-			paddedKey := fmt.Sprintf("%-15s", s.KeyTruncated)
-
-			// 2. Apply colors to the already-padded blocks
-			coloredName := paddedName // We leave name uncolored/default
-			coloredDate := StyleMuted.Render(paddedDate)
-			coloredKey := StyleMuted.Render(paddedKey)
-
-			var coloredRest string
-			if s.IsUnrestricted {
-				if s.RestrictionsText == "Unrestricted (ALL APIs)*" {
-					coloredRest = StyleWarn.Render(paddedRest) // App-restricted but API open
-				} else {
-					coloredRest = StyleFail.Render(paddedRest) // Fully open
-				}
-			} else {
-				coloredRest = StylePass.Render(paddedRest)
-			}
-
-			// 3. Print the blocks separated by a static delimiter
-			fmt.Printf("%s | %s | %s | %s\n", coloredName, coloredDate, coloredRest, coloredKey)
-		}
-
-		fmt.Printf("\nTotal API keys found: %d\n", len(keys))
-		return nil
+		return printKeyTable(cmd.OutOrStdout(), projectID, summaries)
 	},
 }
 
@@ -199,11 +123,86 @@ func init() {
 	rootCmd.AddCommand(listCmd)
 }
 
+func fetchTruncatedKey(ctx context.Context, errOut io.Writer, client *apikeys.Client, keyName string) string {
+	resp, err := client.GetKeyString(ctx, &apikeyspb.GetKeyStringRequest{Name: keyName})
+	if err != nil {
+		if !jsonOutput {
+			_, _ = fmt.Fprintf(errOut, "warning: failed to get string for key %q: %v\n", keyName, err)
+		}
+		return "ERROR"
+	}
+	return truncateKey(resp.KeyString)
+}
+
+func sortKeys(keys []*apikeyspb.Key) {
+	// Sort keys: unrestricted first, then oldest creation date first.
+	sort.Slice(keys, func(i, j int) bool {
+		iUnrestricted := isUnrestrictedAPI(keys[i])
+		jUnrestricted := isUnrestrictedAPI(keys[j])
+		if iUnrestricted != jUnrestricted {
+			return iUnrestricted
+		}
+		return keys[i].CreateTime.AsTime().Before(keys[j].CreateTime.AsTime())
+	})
+}
+
+func printKeyTable(w io.Writer, projectID string, summaries []APIKeySummary) error {
+	ew := &errWriter{w: w}
+	if len(summaries) == 0 {
+		ew.println("No API keys found in this project.")
+		return ew.err
+	}
+
+	ew.println(StyleAccent.Render(fmt.Sprintf("Fetching API Keys for project: %s\n", projectID)))
+
+	// Pad raw strings BEFORE applying lipgloss styling so ANSI codes do not break alignment.
+	h1 := StyleAccent.Render(fmt.Sprintf("%-35s", "Display Name"))
+	h2 := StyleAccent.Render(fmt.Sprintf("%-12s", "Created"))
+	h3 := StyleAccent.Render(fmt.Sprintf("%-30s", "API Restrictions"))
+	h4 := StyleAccent.Render("API Key")
+
+	ew.printf("%s | %s | %s | %s\n", h1, h2, h3, h4)
+	ew.println(StyleCommand.Render(strings.Repeat("-", 105)))
+
+	for _, s := range summaries {
+		dispName := truncateDisplay(s.DisplayName, 33)
+		createdFormatted := s.CreateTime
+		if len(createdFormatted) >= 10 {
+			createdFormatted = createdFormatted[:10]
+		}
+
+		paddedName := fmt.Sprintf("%-35s", dispName)
+		paddedDate := fmt.Sprintf("%-12s", createdFormatted)
+		paddedRest := fmt.Sprintf("%-30s", s.RestrictionsText)
+		paddedKey := fmt.Sprintf("%-15s", s.KeyTruncated)
+
+		coloredDate := StyleMuted.Render(paddedDate)
+		coloredKey := StyleMuted.Render(paddedKey)
+		coloredRest := styleRestriction(s, paddedRest)
+
+		ew.printf("%s | %s | %s | %s\n", paddedName, coloredDate, coloredRest, coloredKey)
+	}
+
+	ew.printf("\nTotal API keys found: %d\n", len(summaries))
+	return ew.err
+}
+
+func styleRestriction(s APIKeySummary, padded string) string {
+	switch {
+	case !s.IsUnrestricted:
+		return StylePass.Render(padded)
+	case s.RestrictionsText == "Unrestricted (ALL APIs)*":
+		return StyleWarn.Render(padded)
+	default:
+		return StyleFail.Render(padded)
+	}
+}
+
 func isUnrestrictedAPI(k *apikeyspb.Key) bool {
 	return k.Restrictions == nil || len(k.Restrictions.ApiTargets) == 0
 }
 
-func getRestrictionsText(k *apikeyspb.Key) string {
+func restrictionsText(k *apikeyspb.Key) string {
 	if k.Restrictions == nil {
 		return "Unrestricted (ALL APIs)"
 	}
@@ -212,11 +211,7 @@ func getRestrictionsText(k *apikeyspb.Key) string {
 		return "Unrestricted (ALL APIs)*"
 	}
 	if len(apiTargets) == 1 {
-		svc := apiTargets[0].Service
-		if len(svc) > 28 {
-			svc = svc[:25] + "..."
-		}
-		return svc
+		return truncateDisplay(apiTargets[0].Service, 28)
 	}
 	return fmt.Sprintf("Restricted (%d APIs)", len(apiTargets))
 }

@@ -12,9 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// apikeyscan audits Google Cloud projects for API keys and surfaces
+// unrestricted keys that pose security risks.
 package main
 
-import "apikeyscan/cmd"
+import "github.com/ghchinoy/apikeyscan/cmd"
 
 func main() {
 	cmd.Execute()

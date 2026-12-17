@@ -17,24 +17,24 @@ package cmd
 import "github.com/charmbracelet/lipgloss"
 
 var (
-	// StyleAccent: Landmarks (Headers, Group Titles)
+	// StyleAccent highlights landmarks such as headers and group titles.
 	StyleAccent = lipgloss.NewStyle().Foreground(lipgloss.AdaptiveColor{Light: "#399ee6", Dark: "#59c2ff"})
 
-	// StyleCommand: Scan Targets (Command names, Flags)
+	// StyleCommand highlights scan targets such as command names, APIs, and dividers.
 	StyleCommand = lipgloss.NewStyle().Foreground(lipgloss.AdaptiveColor{Light: "#5c6166", Dark: "#bfbdb6"})
 
-	// StylePass: Success states (Completed tasks, safe configurations)
+	// StylePass indicates safe configurations and successful states.
 	StylePass = lipgloss.NewStyle().Foreground(lipgloss.AdaptiveColor{Light: "#86b300", Dark: "#c2d94c"})
 
-	// StyleWarn: Warnings (Pending states, potentially unsafe configs)
+	// StyleWarn indicates partially restricted or potentially unsafe configurations.
 	StyleWarn = lipgloss.NewStyle().Foreground(lipgloss.AdaptiveColor{Light: "#f2ae49", Dark: "#ffb454"})
 
-	// StyleFail: Error (Failed tasks, explicitly dangerous states like unrestricted APIs)
+	// StyleFail indicates errors or dangerous states such as unrestricted API keys.
 	StyleFail = lipgloss.NewStyle().Foreground(lipgloss.AdaptiveColor{Light: "#f07171", Dark: "#f07178"})
 
-	// StyleMuted: De-emphasis (Metadata, Types, Defaults, truncated strings)
+	// StyleMuted de-emphasizes metadata, dates, and truncated key strings.
 	StyleMuted = lipgloss.NewStyle().Foreground(lipgloss.AdaptiveColor{Light: "#828c99", Dark: "#6c7680"})
 
-	// StyleID: Identifiers (UIDs)
+	// StyleID highlights resource identifiers such as key UIDs.
 	StyleID = lipgloss.NewStyle().Foreground(lipgloss.AdaptiveColor{Light: "#46ba94", Dark: "#95e6cb"})
 )
